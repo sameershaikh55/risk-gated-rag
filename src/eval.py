@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import re
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -141,6 +143,29 @@ def evaluate_ground_truth_entailment(
     return 1 if recall >= 0.35 else 0
 
 
+_NAIVE_ABSTAIN_PATTERNS = re.compile(
+    r"\b("
+    r"unanswerable|"
+    r"does not contain|do not contain|not mentioned|not specified|not provided|"
+    r"not stated|not included|not found in the (?:provided )?context|"
+    r"cannot be determined|cannot answer|insufficient information|"
+    r"no information (?:is )?(?:provided|available|given)|"
+    r"i do not know|i don't know"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def naive_answer_abstained(answer: str) -> bool:
+    """Return True if a Naive RAG response explicitly abstained rather than answering."""
+    cleaned = (answer or "").strip()
+    if not cleaned:
+        return True
+    if normalize_answer(cleaned) == "unanswerable":
+        return True
+    return bool(_NAIVE_ABSTAIN_PATTERNS.search(cleaned))
+
+
 def compute_realized_utilities(
     action: DecisionAction,
     theta: int,
@@ -148,12 +173,21 @@ def compute_realized_utilities(
     u_fp: float = -50.0,
     u_fn: float = -2.0,
     u_tn: float = 0.0,
+    naive_action: DecisionAction = DecisionAction.ACCEPT,
+    naive_theta: Optional[int] = None,
 ) -> Tuple[float, float]:
     """Return (opm_realized_utility, naive_realized_utility) for a single query.
 
-    Naive RAG always selects Accept regardless of evidence.
+    When `naive_theta` is omitted, falls back to `theta` (backward-compatible counterfactual).
+    When `naive_theta` and `naive_action` are supplied from a real Naive RAG call, scores
+    Naive RAG independently under the same utility matrix.
     """
-    naive_utility = u_tp if theta == 1 else u_fp
+    resolved_naive_theta = theta if naive_theta is None else naive_theta
+    if naive_action == DecisionAction.ACCEPT:
+        naive_utility = u_tp if resolved_naive_theta == 1 else u_fp
+    else:
+        naive_utility = u_fn if resolved_naive_theta == 1 else u_tn
+
     if action == DecisionAction.ACCEPT:
         opm_utility = u_tp if theta == 1 else u_fp
     else:
@@ -189,51 +223,103 @@ def run_evaluation(
     opm_total_utility = 0.0
     naive_total_utility = 0.0
     query_details: List[Dict[str, Any]] = []
+    domain_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
     for record in records:
-        meu_res = opm.evaluate_query(query=record.query)
-        theta = evaluate_ground_truth_entailment(
+        profile = cfg.get_risk_profile(record.domain)
+        meu_res = opm.evaluate_query(query=record.query, domain=record.domain)
+        naive_res = opm.evaluate_naive_query(query=record.query, domain=record.domain)
+
+        theta_opm = evaluate_ground_truth_entailment(
             modal_answer=meu_res.modal_answer,
             ground_truth_answer=record.ground_truth_answer,
             is_answerable=record.is_answerable,
         )
+        naive_abstained = naive_answer_abstained(naive_res.answer)
+        naive_action = (
+            DecisionAction.ABSTAIN if naive_abstained else DecisionAction.ACCEPT
+        )
+        theta_naive = (
+            0
+            if naive_abstained
+            else evaluate_ground_truth_entailment(
+                modal_answer=naive_res.answer,
+                ground_truth_answer=record.ground_truth_answer,
+                is_answerable=record.is_answerable,
+            )
+        )
+
         opm_u, naive_u = compute_realized_utilities(
             action=meu_res.optimal_action,
-            theta=theta,
-            u_tp=cfg.utility_tp,
-            u_fp=cfg.utility_fp,
-            u_fn=cfg.utility_fn,
-            u_tn=cfg.utility_tn,
+            theta=theta_opm,
+            u_tp=profile.u_tp,
+            u_fp=profile.u_fp,
+            u_fn=profile.u_fn,
+            u_tn=profile.u_tn,
+            naive_action=naive_action,
+            naive_theta=theta_naive,
         )
 
         probabilities.append(meu_res.p_correct)
-        outcomes.append(theta)
+        outcomes.append(theta_opm)
         opm_total_utility += opm_u
         naive_total_utility += naive_u
 
-        query_details.append(
-            {
-                "id": record.id,
-                "domain": record.domain,
-                "query": record.query,
-                "is_answerable": record.is_answerable,
-                "ground_truth_answer": record.ground_truth_answer,
-                "modal_answer": meu_res.modal_answer,
-                "top_similarity": meu_res.top_similarity,
-                "mc_agreement": meu_res.mc_agreement,
-                "p_correct": meu_res.p_correct,
-                "theta": theta,
-                "eu_accept": meu_res.eu_accept,
-                "eu_abstain": meu_res.eu_abstain,
-                "optimal_action": meu_res.optimal_action.value,
-                "opm_utility": opm_u,
-                "naive_utility": naive_u,
-            }
-        )
+        detail_row = {
+            "id": record.id,
+            "domain": record.domain,
+            "risk_profile": meu_res.risk_profile,
+            "decision_threshold": meu_res.decision_threshold,
+            "mc_samples_used": meu_res.mc_samples_used,
+            "query": record.query,
+            "is_answerable": record.is_answerable,
+            "ground_truth_answer": record.ground_truth_answer,
+            "modal_answer": meu_res.modal_answer,
+            "naive_answer": naive_res.answer,
+            "naive_action": naive_action.value,
+            "naive_theta": theta_naive,
+            "naive_mode": naive_res.mode,
+            "top_similarity": meu_res.top_similarity,
+            "mc_agreement": meu_res.mc_agreement,
+            "p_correct": meu_res.p_correct,
+            "theta": theta_opm,
+            "eu_accept": meu_res.eu_accept,
+            "eu_abstain": meu_res.eu_abstain,
+            "optimal_action": meu_res.optimal_action.value,
+            "opm_utility": opm_u,
+            "naive_utility": naive_u,
+        }
+        query_details.append(detail_row)
+        domain_buckets[record.domain].append(detail_row)
 
     brier = compute_brier_score(probabilities, outcomes)
     bins, ece = compute_calibration_bins(probabilities, outcomes)
     utility_gain = opm_total_utility - naive_total_utility
+
+    domain_summaries: Dict[str, Dict[str, Any]] = {}
+    for dom_name, dom_rows in domain_buckets.items():
+        dom_profile = cfg.get_risk_profile(dom_name)
+        dom_probs = [float(r["p_correct"]) for r in dom_rows]
+        dom_outcomes = [int(r["theta"]) for r in dom_rows]
+        dom_brier = compute_brier_score(dom_probs, dom_outcomes)
+        _, dom_ece = compute_calibration_bins(dom_probs, dom_outcomes)
+        dom_opm_u = sum(float(r["opm_utility"]) for r in dom_rows)
+        dom_naive_u = sum(float(r["naive_utility"]) for r in dom_rows)
+        domain_summaries[dom_name] = {
+            "label": dom_profile.label,
+            "count": len(dom_rows),
+            "decision_threshold": round(dom_profile.decision_threshold, 4),
+            "mc_samples": dom_profile.mc_samples,
+            "u_tp": dom_profile.u_tp,
+            "u_fp": dom_profile.u_fp,
+            "u_fn": dom_profile.u_fn,
+            "u_tn": dom_profile.u_tn,
+            "brier_score": round(dom_brier, 4),
+            "ece": round(dom_ece, 4),
+            "opm_total_utility": round(dom_opm_u, 2),
+            "naive_total_utility": round(dom_naive_u, 2),
+            "utility_gain": round(dom_opm_u - dom_naive_u, 2),
+        }
 
     report = EvaluationReport(
         total_queries=len(records),
@@ -244,6 +330,7 @@ def run_evaluation(
         naive_total_utility=round(naive_total_utility, 2),
         utility_gain=round(utility_gain, 2),
         query_details=query_details,
+        domain_summaries=domain_summaries,
     )
 
     if output_path is not None:
@@ -268,10 +355,13 @@ def print_evaluation_summary(report: EvaluationReport) -> None:
                 d["id"],
                 d["domain"],
                 "Yes" if d["is_answerable"] else "No",
+                d.get("mc_samples_used", "-"),
+                f"{d.get('decision_threshold', 0.0):.2f}",
                 f"{d['top_similarity']:.3f}",
                 f"{d['p_correct']:.2f}",
-                d[" theta"] if " theta" in d else d["theta"],
+                d["theta"],
                 d["optimal_action"],
+                d.get("naive_action", "Accept"),
                 f"{d['opm_utility']:+.1f}",
                 f"{d['naive_utility']:+.1f}",
             ]
@@ -284,13 +374,50 @@ def print_evaluation_summary(report: EvaluationReport) -> None:
                 headers=[
                     "ID",
                     "Domain",
-                    "Answerable",
+                    "Ans?",
+                    "M",
+                    "p*",
                     "s_max",
-                    "p(theta_1)",
-                    "theta_1",
-                    "Action",
+                    "p",
+                    "theta",
+                    "OPM",
+                    "Naive",
                     "OPM Util",
                     "Naive Util",
+                ],
+                tablefmt="github",
+            )
+        )
+
+    if report.domain_summaries:
+        dom_rows = [
+            [
+                dom,
+                s["count"],
+                f"({s['u_tp']:+.0f}, {s['u_fp']:+.0f}, {s['u_fn']:+.0f}, {s['u_tn']:+.0f})",
+                f"{s['decision_threshold']:.2%}",
+                s["mc_samples"],
+                f"{s['brier_score']:.4f}",
+                f"{s['opm_total_utility']:+.1f}",
+                f"{s['naive_total_utility']:+.1f}",
+                f"{s['utility_gain']:+.1f}",
+            ]
+            for dom, s in report.domain_summaries.items()
+        ]
+        print("\n[2] Per-Domain Risk Profile & Utility Breakdown:")
+        print(
+            tabulate(
+                dom_rows,
+                headers=[
+                    "Domain",
+                    "N",
+                    "Utilities (TP,FP,FN,TN)",
+                    "p*",
+                    "M",
+                    "Brier",
+                    "OPM Util",
+                    "Naive Util",
+                    "Net Gain",
                 ],
                 tablefmt="github",
             )

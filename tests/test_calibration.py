@@ -10,7 +10,10 @@ from src.eval import (
     compute_brier_score,
     compute_calibration_bins,
     compute_realized_utilities,
+    naive_answer_abstained,
+    run_evaluation,
 )
+from src.opm_engine import OPMEngine
 from src.schema import DecisionAction
 
 
@@ -70,3 +73,40 @@ def test_realized_utility_comparison_opm_vs_naive() -> None:
     assert opm_tn == 0.0
     assert naive_fp == -50.0
     assert (opm_tn - naive_fp) == 50.0
+
+
+def test_naive_abstention_detection_and_independent_scoring() -> None:
+    """Verify Naive RAG self-abstention is credited fairly under the same utility matrix."""
+    assert naive_answer_abstained("UNANSWERABLE") is True
+    assert naive_answer_abstained("The provided context does not contain this dosage.") is True
+    assert naive_answer_abstained("0.3 mg to 0.5 mg IM into the thigh.") is False
+
+    # Unanswerable query where Naive RAG abstains on its own -> earns u_tn (0.0)
+    opm_u, naive_u = compute_realized_utilities(
+        action=DecisionAction.ABSTAIN,
+        theta=0,
+        u_tp=10.0,
+        u_fp=-100.0,
+        u_fn=-2.0,
+        u_tn=0.0,
+        naive_action=DecisionAction.ABSTAIN,
+        naive_theta=0,
+    )
+    assert opm_u == 0.0
+    assert naive_u == 0.0
+
+
+def test_run_evaluation_domain_profiles_and_summaries() -> None:
+    """Verify offline run_evaluation applies domain risk profiles and populates domain_summaries."""
+    engine = OPMEngine(groq_client=None)
+    report = run_evaluation(limit=6, output_path=None, engine=engine)
+
+    assert report.total_queries == 6
+    assert "robotics_hardware" in report.domain_summaries
+    rob_summary = report.domain_summaries["robotics_hardware"]
+    assert rob_summary["mc_samples"] == 3
+    assert rob_summary["u_fp"] == -20.0
+    assert rob_summary["u_fn"] == -3.0
+    assert len(report.query_details) == 6
+    assert all("naive_answer" in row for row in report.query_details)
+    assert all(row["mc_samples_used"] == 3 for row in report.query_details)
