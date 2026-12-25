@@ -9,7 +9,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from groq import Groq, RateLimitError
 
-from src.config import ABSTAIN_FALLBACK_MESSAGE, AppConfig, get_groq_client, settings
+from src.config import (
+    ABSTAIN_FALLBACK_MESSAGE,
+    AppConfig,
+    compute_decision_threshold,
+    compute_recommended_mc_samples,
+    get_groq_client,
+    settings,
+)
 from src.logger import get_logger
 from src.prompts import PromptTemplate, load_prompt
 from src.rate_limiter import (
@@ -19,7 +26,7 @@ from src.rate_limiter import (
     parse_retry_after_seconds,
 )
 from src.retriever import CorpusRetriever, _default_retriever
-from src.schema import DecisionAction, LLMSampleOutput, MEUResult
+from src.schema import DecisionAction, LLMSampleOutput, MEUResult, NaiveRAGResult
 
 logger = get_logger(__name__)
 
@@ -114,25 +121,16 @@ def answers_equivalent(ans_a: str, ans_b: str) -> bool:
     return dice_score >= 0.55
 
 
-def compute_decision_threshold(
-    u_tp: float = 10.0,
-    u_fp: float = -50.0,
-    u_fn: float = -2.0,
-    u_tn: float = 0.0,
-) -> float:
-    """Compute the critical probability threshold p* where EU(Accept) == EU(Abstain).
+_CHUNK_DOMAIN_RE = re.compile(r"^\[([^|\]]+)\|")
 
-    Formula:
-        p* = (u_TN - u_FP) / ((u_TP - u_FN) + (u_TN - u_FP))
-    """
-    numerator = u_tn - u_fp
-    denominator = (u_tp - u_fn) + (u_tn - u_fp)
-    if denominator <= 0.0:
-        raise ValueError(
-            f"Invalid utility matrix: denominator {denominator} must be positive."
-        )
-    p_star = numerator / denominator
-    return float(max(0.0, min(1.0, p_star)))
+
+def extract_chunk_domain(chunk_text: str) -> Optional[str]:
+    """Extract the domain identifier from a formatted chunk header '[domain | section]'."""
+    match = _CHUNK_DOMAIN_RE.match((chunk_text or "").strip())
+    if not match:
+        return None
+    domain = match.group(1).strip().lower()
+    return domain or None
 
 
 def compute_expected_utilities(
@@ -244,6 +242,7 @@ class OPMEngine:
         groq_client: Any = _UNSET,
         retriever: Optional[CorpusRetriever] = None,
         prompt_template: Optional[PromptTemplate] = None,
+        naive_prompt_template: Optional[PromptTemplate] = None,
         rate_limiter: Optional[SlidingWindowRateLimiter] = None,
     ) -> None:
         self.config = config or settings
@@ -254,6 +253,9 @@ class OPMEngine:
         )
         self.retriever = retriever or _default_retriever
         self.prompt_template = prompt_template or load_prompt("rag_opm", "v1")
+        self.naive_prompt_template = naive_prompt_template or load_prompt(
+            "rag_naive", "v1"
+        )
         if rate_limiter is not None:
             self.rate_limiter = rate_limiter
         elif config is None:
@@ -265,10 +267,14 @@ class OPMEngine:
                 headroom=self.config.groq_rate_limit_headroom,
             )
 
-    def _call_groq_single_sample(
-        self, messages: List[Dict[str, str]], sample_idx: int
-    ) -> Optional[LLMSampleOutput]:
-        """Attempt a single stochastic completion via Groq with proactive rate limiting."""
+    def _call_groq_raw_completion(
+        self,
+        messages: List[Dict[str, str]],
+        sample_idx: int,
+        temperature: float,
+        json_mode: bool = True,
+    ) -> Optional[str]:
+        """Run a single Groq chat completion with proactive rate limiting and fallback routing."""
         if self.groq_client is None:
             return None
 
@@ -276,7 +282,6 @@ class OPMEngine:
             self.config.groq_model,
             self.config.fallback_model,
         ]
-        # Remove duplicates while preserving order
         unique_models: List[str] = []
         for m in models_to_try:
             if m and m not in unique_models:
@@ -306,34 +311,30 @@ class OPMEngine:
                 )
                 try:
                     completions_api = self.groq_client.chat.completions
+                    create_kwargs: Dict[str, Any] = {
+                        "model": model_name,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": self.config.groq_max_tokens,
+                    }
+                    if json_mode:
+                        create_kwargs["response_format"] = {"type": "json_object"}
+
                     with_raw = getattr(completions_api, "with_raw_response", None)
                     if with_raw is not None and callable(
                         getattr(with_raw, "create", None)
                     ):
-                        raw_resp = with_raw.create(
-                            model=model_name,
-                            messages=messages,  # type: ignore[arg-type]
-                            temperature=self.config.mc_temperature,
-                            max_tokens=self.config.groq_max_tokens,
-                            response_format={"type": "json_object"},
-                        )
+                        raw_resp = with_raw.create(**create_kwargs)
                         self.rate_limiter.update_from_headers(
                             model_name, getattr(raw_resp, "headers", None)
                         )
                         completion = raw_resp.parse()
                     else:
-                        completion = completions_api.create(
-                            model=model_name,
-                            messages=messages,  # type: ignore[arg-type]
-                            temperature=self.config.mc_temperature,
-                            max_tokens=self.config.groq_max_tokens,
-                            response_format={"type": "json_object"},
-                        )
+                        completion = completions_api.create(**create_kwargs)
                     usage = getattr(completion, "usage", None)
                     actual_tokens = getattr(usage, "total_tokens", None)
                     self.rate_limiter.record_actual_usage(entry, actual_tokens)
-                    content = completion.choices[0].message.content or ""
-                    return parse_llm_json_output(content)
+                    return (completion.choices[0].message.content or "").strip()
                 except Exception as exc:
                     is_429 = isinstance(exc, RateLimitError) or (
                         getattr(exc, "status_code", None) == 429
@@ -406,6 +407,27 @@ class OPMEngine:
                     )
                     break
         return None
+
+    def _call_groq_single_sample(
+        self, messages: List[Dict[str, str]], sample_idx: int
+    ) -> Optional[LLMSampleOutput]:
+        """Attempt a single stochastic JSON completion via Groq with proactive rate limiting."""
+        content = self._call_groq_raw_completion(
+            messages=messages,
+            sample_idx=sample_idx,
+            temperature=self.config.mc_temperature,
+            json_mode=True,
+        )
+        if not content:
+            return None
+        try:
+            return parse_llm_json_output(content)
+        except Exception as exc:
+            logger.warning(
+                "Failed to parse Groq JSON sample output",
+                extra={"payload": {"sample_idx": sample_idx, "error": str(exc)}},
+            )
+            return None
 
     def _grounded_extractive_fallback(
         self,
@@ -532,6 +554,84 @@ class OPMEngine:
 
         return samples
 
+    def _naive_extractive_fallback(
+        self, query: str, context_chunks: List[str]
+    ) -> str:
+        """Deterministic unconstrained extractive fallback for Naive RAG in offline mode."""
+        if not context_chunks:
+            return "Based on general knowledge, no specific corpus excerpt was matched."
+
+        query_tokens = set(normalize_answer(query).split())
+        candidate_sentences: List[Tuple[float, str]] = []
+        top_chunk_body = re.sub(r"^\[.*?\]\s*", "", context_chunks[0]).strip()
+        for chunk in context_chunks:
+            body = re.sub(r"^\[.*?\]\s*", "", chunk).strip()
+            for sent in re.split(r"(?<=[.!?])\s+", body):
+                sent_clean = sent.strip()
+                if len(sent_clean) < 15:
+                    continue
+                sent_tokens = set(normalize_answer(sent_clean).split())
+                overlap = (
+                    len(query_tokens & sent_tokens) / float(len(query_tokens))
+                    if query_tokens and sent_tokens
+                    else 0.0
+                )
+                candidate_sentences.append((overlap, sent_clean))
+
+        candidate_sentences.sort(key=lambda item: item[0], reverse=True)
+        matching_sents = [s for ov, s in candidate_sentences[:3] if ov >= 0.12]
+        if len(matching_sents) >= 2:
+            return " ".join(matching_sents)
+        if candidate_sentences:
+            return candidate_sentences[0][1]
+        return top_chunk_body
+
+    def evaluate_naive_query(
+        self,
+        query: str,
+        domain: Optional[str] = None,
+        top_k: int = 3,
+        retrieved_pairs: Optional[List[Tuple[str, float]]] = None,
+    ) -> NaiveRAGResult:
+        """Execute a single-shot Naive RAG baseline without retrieval gating or MEU abstention."""
+        pairs = (
+            retrieved_pairs
+            if retrieved_pairs is not None
+            else self.retriever.retrieve(query=query, top_k=top_k, domain=domain)
+        )
+        context_chunks = [pair[0] for pair in pairs]
+        top_similarity = float(pairs[0][1]) if pairs else 0.0
+
+        formatted_context = "\n\n".join(
+            f"Chunk {idx + 1}: {chunk}" for idx, chunk in enumerate(context_chunks)
+        )
+        messages = self.naive_prompt_template.render_messages(
+            context=formatted_context, query=query
+        )
+        raw_answer = self._call_groq_raw_completion(
+            messages=messages,
+            sample_idx=0,
+            temperature=self.config.naive_temperature,
+            json_mode=False,
+        )
+        if raw_answer:
+            return NaiveRAGResult(
+                answer=raw_answer,
+                context_chunks=context_chunks,
+                top_similarity=round(top_similarity, 4),
+                mode="live",
+            )
+
+        fallback_answer = self._naive_extractive_fallback(
+            query=query, context_chunks=context_chunks
+        )
+        return NaiveRAGResult(
+            answer=fallback_answer,
+            context_chunks=context_chunks,
+            top_similarity=round(top_similarity, 4),
+            mode="offline_fallback",
+        )
+
     def evaluate_query(
         self,
         query: str,
@@ -544,11 +644,7 @@ class OPMEngine:
         u_tn: Optional[float] = None,
         retrieval_threshold: Optional[float] = None,
     ) -> MEUResult:
-        """Execute full OPM pipeline: Retrieve -> Monte Carlo Sample -> Gate -> MEU Decision."""
-        resolved_u_tp = u_tp if u_tp is not None else self.config.utility_tp
-        resolved_u_fp = u_fp if u_fp is not None else self.config.utility_fp
-        resolved_u_fn = u_fn if u_fn is not None else self.config.utility_fn
-        resolved_u_tn = u_tn if u_tn is not None else self.config.utility_tn
+        """Execute full OPM pipeline: Retrieve -> Resolve Profile -> Dynamic MC -> Gate -> MEU."""
         resolved_tau = (
             retrieval_threshold
             if retrieval_threshold is not None
@@ -561,11 +657,39 @@ class OPMEngine:
         context_chunks = [pair[0] for pair in retrieved_pairs]
         top_similarity = float(retrieved_pairs[0][1]) if retrieved_pairs else 0.0
 
+        # Resolve active domain: explicit filter takes precedence; otherwise infer from top chunk
+        # only when retrieval passes the cosine similarity gate (blocked queries use conservative default).
+        active_domain: Optional[str] = domain.strip().lower() if domain else None
+        if active_domain is None and context_chunks and top_similarity >= resolved_tau:
+            active_domain = extract_chunk_domain(context_chunks[0])
+
+        profile = self.config.get_risk_profile(active_domain)
+        resolved_u_tp = u_tp if u_tp is not None else profile.u_tp
+        resolved_u_fp = u_fp if u_fp is not None else profile.u_fp
+        resolved_u_fn = u_fn if u_fn is not None else profile.u_fn
+        resolved_u_tn = u_tn if u_tn is not None else profile.u_tn
+
+        p_star = compute_decision_threshold(
+            u_tp=resolved_u_tp,
+            u_fp=resolved_u_fp,
+            u_fn=resolved_u_fn,
+            u_tn=resolved_u_tn,
+        )
+        resolved_m = (
+            max(1, int(num_samples))
+            if num_samples is not None
+            else compute_recommended_mc_samples(
+                p_star=p_star,
+                min_samples=1,
+                max_samples=self.config.max_mc_samples,
+            )
+        )
+
         samples = self.sample_completions(
             query=query,
             context_chunks=context_chunks,
             top_similarity=top_similarity,
-            num_samples=num_samples,
+            num_samples=resolved_m,
         )
 
         modal_answer, f_mc, p_correct = aggregate_mc_samples(
@@ -574,12 +698,6 @@ class OPMEngine:
             retrieval_threshold=resolved_tau,
         )
 
-        p_star = compute_decision_threshold(
-            u_tp=resolved_u_tp,
-            u_fp=resolved_u_fp,
-            u_fn=resolved_u_fn,
-            u_tn=resolved_u_tn,
-        )
         eu_accept, eu_abstain = compute_expected_utilities(
             p=p_correct,
             u_tp=resolved_u_tp,
@@ -609,6 +727,9 @@ class OPMEngine:
             top_similarity=round(top_similarity, 4),
             mc_agreement=round(f_mc, 4),
             samples=samples,
+            resolved_domain=active_domain,
+            risk_profile=profile.name,
+            mc_samples_used=len(samples),
         )
 
         logger.info(
@@ -616,6 +737,10 @@ class OPMEngine:
             extra={
                 "payload": {
                     "query": query,
+                    "resolved_domain": result.resolved_domain,
+                    "risk_profile": result.risk_profile,
+                    "mc_samples_used": result.mc_samples_used,
+                    "decision_threshold": result.decision_threshold,
                     "top_similarity": result.top_similarity,
                     "mc_agreement": result.mc_agreement,
                     "p_correct": result.p_correct,

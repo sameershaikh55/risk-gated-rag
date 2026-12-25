@@ -6,13 +6,15 @@ import math
 
 import pytest
 
-from src.config import ABSTAIN_FALLBACK_MESSAGE
+from src.config import ABSTAIN_FALLBACK_MESSAGE, AppConfig
 from src.opm_engine import (
     OPMEngine,
     aggregate_mc_samples,
     answers_equivalent,
     compute_decision_threshold,
     compute_expected_utilities,
+    compute_recommended_mc_samples,
+    extract_chunk_domain,
     select_optimal_action,
 )
 from src.schema import DecisionAction, LLMSampleOutput
@@ -120,3 +122,90 @@ def test_opm_engine_end_to_end_accept_and_abstain() -> None:
     assert res_abstain.p_correct == 0.0
     assert res_abstain.optimal_action == DecisionAction.ABSTAIN
     assert res_abstain.final_response == ABSTAIN_FALLBACK_MESSAGE
+
+
+def test_domain_risk_profiles_and_dynamic_mc_samples() -> None:
+    """Verify centralized domain risk profiles derive exact p* and M (10, 6, 3) automatically."""
+    cfg = AppConfig()
+
+    med = cfg.get_risk_profile("medical_triage")
+    assert math.isclose(med.decision_threshold, 100.0 / 112.0, rel_tol=1e-9)
+    assert med.mc_samples == 10
+
+    reg = cfg.get_risk_profile("eu_ai_act_gdpr")
+    assert math.isclose(reg.decision_threshold, 50.0 / 62.0, rel_tol=1e-9)
+    assert reg.mc_samples == 6
+
+    rob = cfg.get_risk_profile("robotics_hardware")
+    assert math.isclose(rob.decision_threshold, 20.0 / 33.0, rel_tol=1e-9)
+    assert rob.mc_samples == 3
+
+    # Unknown or None domain falls back to conservative global default
+    fallback = cfg.get_risk_profile(None)
+    assert fallback.name == "default"
+    assert fallback.mc_samples == 6
+    assert cfg.get_risk_profile("unknown_domain").name == "default"
+
+    # Clamping behavior when p* demands more than max_samples
+    assert compute_recommended_mc_samples(0.95, max_samples=10) == 10
+    assert compute_recommended_mc_samples(0.95, max_samples=None) == 20
+    assert compute_recommended_mc_samples(0.80, max_samples=10) == 5
+
+
+def test_opm_engine_auto_domain_resolution_and_overrides() -> None:
+    """Verify OPMEngine infers domain profile automatically and respects explicit overrides."""
+    assert extract_chunk_domain("[medical_triage | Anaphylaxis] text") == "medical_triage"
+    assert extract_chunk_domain("no header text") is None
+
+    engine = OPMEngine(groq_client=None)
+
+    # Auto-inferred robotics_hardware -> M=3, p*=20/33
+    rob_res = engine.evaluate_query(
+        query="What are the six primary engineering material families used in robot prototyping and the four primary mechanical failure modes?"
+    )
+    assert rob_res.resolved_domain == "robotics_hardware"
+    assert rob_res.risk_profile == "robotics_hardware"
+    assert rob_res.mc_samples_used == 3
+    assert math.isclose(rob_res.decision_threshold, round(20.0 / 33.0, 4), abs_tol=1e-4)
+
+    # Auto-inferred medical_triage -> M=10, p*=100/112
+    med_res = engine.evaluate_query(
+        query="What is the adult intramuscular epinephrine dosage and concentration for acute anaphylaxis?"
+    )
+    assert med_res.resolved_domain == "medical_triage"
+    assert med_res.risk_profile == "medical_triage"
+    assert med_res.mc_samples_used == 10
+    assert math.isclose(med_res.decision_threshold, round(100.0 / 112.0, 4), abs_tol=1e-4)
+
+    # Explicit u_fp override dynamically updates both p* and M
+    override_res = engine.evaluate_query(
+        query="What are the six primary engineering material families used in robot prototyping and the four primary mechanical failure modes?",
+        domain="robotics_hardware",
+        u_fp=-100.0,
+        u_fn=-2.0,
+    )
+    assert override_res.mc_samples_used == 10
+    assert math.isclose(
+        override_res.decision_threshold, round(100.0 / 112.0, 4), abs_tol=1e-4
+    )
+
+    # Explicit num_samples override takes precedence over dynamic M
+    manual_m_res = engine.evaluate_query(
+        query="What is the adult intramuscular epinephrine dosage and concentration for acute anaphylaxis?",
+        domain="medical_triage",
+        num_samples=4,
+    )
+    assert manual_m_res.mc_samples_used == 4
+
+
+def test_evaluate_naive_query_offline_fallback() -> None:
+    """Verify Naive RAG baseline runs single-shot without abstention gating in offline mode."""
+    engine = OPMEngine(groq_client=None)
+    naive_res = engine.evaluate_naive_query(
+        query="What is the adult intramuscular epinephrine dosage and concentration for acute anaphylaxis?",
+        domain="medical_triage",
+    )
+    assert naive_res.mode == "offline_fallback"
+    assert naive_res.answer != ""
+    assert naive_res.answer != ABSTAIN_FALLBACK_MESSAGE
+    assert len(naive_res.context_chunks) >= 1

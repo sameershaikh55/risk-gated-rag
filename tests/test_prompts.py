@@ -20,6 +20,21 @@ def test_load_default_rag_opm_prompt() -> None:
     assert "{query}" in template.user_prompt_template
 
 
+def test_load_naive_rag_prompt() -> None:
+    """Verify prompts/rag_naive/v1.yaml loads cleanly for the Naive RAG baseline."""
+    template = load_prompt("rag_naive", "v1")
+    assert template.version == "1.0"
+    assert template.name == "rag_naive_standard_qa"
+    assert "{context}" in template.user_prompt_template
+    assert "{query}" in template.user_prompt_template
+    messages = template.render_messages(
+        context="Adult epinephrine dose is 0.3 mg to 0.5 mg IM.",
+        query="What is the adult epinephrine dose?",
+    )
+    assert len(messages) == 2
+    assert "0.3 mg" in messages[1]["content"]
+
+
 def test_render_messages_interpolates_context_and_query() -> None:
     """Verify system and user messages are rendered with context and query."""
     template = load_prompt("rag_opm", "v1")

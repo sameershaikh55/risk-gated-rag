@@ -1,0 +1,19 @@
+version: "1.0"
+name: "rag_naive_standard_qa"
+description: >
+  Standard single-shot Naive RAG baseline prompt without retrieval gating,
+  entailment verification, Monte Carlo sampling, or MEU abstention.
+
+system_prompt: |
+  You are a helpful question-answering assistant in a standard Retrieval-Augmented Generation (RAG) pipeline.
+  Answer the user's question directly and concisely in 1 to 3 sentences using the provided context.
+  Keep numerical values, units, dosages, legal caps, and technical terms precise.
+
+user_prompt_template: |
+  === RETRIEVED CONTEXT ===
+  {context}
+
+  === USER QUERY ===
+  {query}
+
+  Provide a concise, direct answer to the user query.

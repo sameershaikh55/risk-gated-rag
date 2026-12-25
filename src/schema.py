@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -112,6 +112,42 @@ class MEUResult(BaseModel):
         default_factory=list,
         description="Individual stochastic completions collected during Monte Carlo sampling.",
     )
+    resolved_domain: Optional[str] = Field(
+        default=None,
+        description="Active domain resolved from explicit filter or top retrieved chunk.",
+    )
+    risk_profile: str = Field(
+        default="default",
+        description="Name of the RiskProfile applied to this query.",
+    )
+    mc_samples_used: int = Field(
+        default=0,
+        ge=0,
+        description="Actual number of Monte Carlo samples executed for this query.",
+    )
+
+
+class NaiveRAGResult(BaseModel):
+    """Single-shot unconstrained Naive RAG baseline response for head-to-head comparison."""
+
+    answer: str = Field(
+        ...,
+        description="Direct single-shot answer produced by Naive RAG without OPM gating.",
+    )
+    context_chunks: List[str] = Field(
+        default_factory=list,
+        description="Top-k retrieved text chunks provided to the Naive RAG prompt.",
+    )
+    top_similarity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Maximum cosine similarity s_max of the retrieved chunks.",
+    )
+    mode: str = Field(
+        default="live",
+        description="Execution mode: 'live' (Groq LLM call) or 'offline_fallback'.",
+    )
 
 
 class EvalQueryRecord(BaseModel):
@@ -162,4 +198,8 @@ class EvaluationReport(BaseModel):
     query_details: List[Dict[str, Any]] = Field(
         default_factory=list,
         description="Per-query evaluation breakdown for telemetry and visualization.",
+    )
+    domain_summaries: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-domain risk profile, calibration, and realized utility summaries.",
     )
