@@ -278,14 +278,7 @@ class OPMEngine:
         if self.groq_client is None:
             return None
 
-        models_to_try = [
-            self.config.groq_model,
-            self.config.fallback_model,
-        ]
-        unique_models: List[str] = []
-        for m in models_to_try:
-            if m and m not in unique_models:
-                unique_models.append(m)
+        unique_models = self.config.model_chain
 
         estimated_tokens = estimate_request_tokens(
             messages=messages, max_tokens=self.config.groq_max_tokens
@@ -528,6 +521,7 @@ class OPMEngine:
         context_chunks: List[str],
         top_similarity: float,
         num_samples: Optional[int] = None,
+        strict_live: bool = False,
     ) -> List[LLMSampleOutput]:
         """Run M Monte Carlo completions and return structured LLMSampleOutput objects."""
         m_count = max(
@@ -544,6 +538,11 @@ class OPMEngine:
         for idx in range(m_count):
             sample = self._call_groq_single_sample(messages=messages, sample_idx=idx)
             if sample is None:
+                if strict_live:
+                    raise RuntimeError(
+                        f"Strict live mode enabled: all Groq models ({self.config.model_chain}) "
+                        f"failed or exhausted quota on sample #{idx + 1}."
+                    )
                 sample = self._grounded_extractive_fallback(
                     query=query,
                     context_chunks=context_chunks,
@@ -592,6 +591,7 @@ class OPMEngine:
         domain: Optional[str] = None,
         top_k: int = 3,
         retrieved_pairs: Optional[List[Tuple[str, float]]] = None,
+        strict_live: bool = False,
     ) -> NaiveRAGResult:
         """Execute a single-shot Naive RAG baseline without retrieval gating or MEU abstention."""
         pairs = (
@@ -622,6 +622,12 @@ class OPMEngine:
                 mode="live",
             )
 
+        if strict_live:
+            raise RuntimeError(
+                f"Strict live mode enabled: all Groq models ({self.config.model_chain}) "
+                "failed or exhausted quota on Naive RAG call."
+            )
+
         fallback_answer = self._naive_extractive_fallback(
             query=query, context_chunks=context_chunks
         )
@@ -643,6 +649,7 @@ class OPMEngine:
         u_fn: Optional[float] = None,
         u_tn: Optional[float] = None,
         retrieval_threshold: Optional[float] = None,
+        strict_live: bool = False,
     ) -> MEUResult:
         """Execute full OPM pipeline: Retrieve -> Resolve Profile -> Dynamic MC -> Gate -> MEU."""
         resolved_tau = (
@@ -690,6 +697,7 @@ class OPMEngine:
             context_chunks=context_chunks,
             top_similarity=top_similarity,
             num_samples=resolved_m,
+            strict_live=strict_live,
         )
 
         modal_answer, f_mc, p_correct = aggregate_mc_samples(

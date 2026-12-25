@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from tabulate import tabulate
 
 from src.config import AppConfig, settings
-from src.io_utils import read_jsonl, write_json_atomic
+from src.io_utils import read_json, read_jsonl, write_json_atomic
 from src.logger import get_logger
 from src.opm_engine import (
     OPMEngine,
@@ -207,28 +207,107 @@ def load_golden_benchmark(
     return records
 
 
+def _build_report_from_details(
+    query_details: List[Dict[str, Any]],
+    cfg: AppConfig,
+) -> EvaluationReport:
+    """Aggregate EvaluationReport metrics and per-domain summaries from query_details."""
+    probabilities = [float(r["p_correct"]) for r in query_details]
+    outcomes = [int(r["theta"]) for r in query_details]
+    opm_total_utility = sum(float(r["opm_utility"]) for r in query_details)
+    naive_total_utility = sum(float(r["naive_utility"]) for r in query_details)
+
+    domain_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in query_details:
+        domain_buckets[str(row["domain"])].append(row)
+
+    brier = compute_brier_score(probabilities, outcomes)
+    bins, ece = compute_calibration_bins(probabilities, outcomes)
+    utility_gain = opm_total_utility - naive_total_utility
+
+    domain_summaries: Dict[str, Dict[str, Any]] = {}
+    for dom_name, dom_rows in domain_buckets.items():
+        dom_profile = cfg.get_risk_profile(dom_name)
+        dom_probs = [float(r["p_correct"]) for r in dom_rows]
+        dom_outcomes = [int(r["theta"]) for r in dom_rows]
+        dom_brier = compute_brier_score(dom_probs, dom_outcomes)
+        _, dom_ece = compute_calibration_bins(dom_probs, dom_outcomes)
+        dom_opm_u = sum(float(r["opm_utility"]) for r in dom_rows)
+        dom_naive_u = sum(float(r["naive_utility"]) for r in dom_rows)
+        domain_summaries[dom_name] = {
+            "label": dom_profile.label,
+            "count": len(dom_rows),
+            "decision_threshold": round(dom_profile.decision_threshold, 4),
+            "mc_samples": dom_profile.mc_samples,
+            "u_tp": dom_profile.u_tp,
+            "u_fp": dom_profile.u_fp,
+            "u_fn": dom_profile.u_fn,
+            "u_tn": dom_profile.u_tn,
+            "brier_score": round(dom_brier, 4),
+            "ece": round(dom_ece, 4),
+            "opm_total_utility": round(dom_opm_u, 2),
+            "naive_total_utility": round(dom_naive_u, 2),
+            "utility_gain": round(dom_opm_u - dom_naive_u, 2),
+        }
+
+    return EvaluationReport(
+        total_queries=len(query_details),
+        brier_score=round(brier, 4),
+        ece=round(ece, 4),
+        bins=bins,
+        opm_total_utility=round(opm_total_utility, 2),
+        naive_total_utility=round(naive_total_utility, 2),
+        utility_gain=round(utility_gain, 2),
+        query_details=query_details,
+        domain_summaries=domain_summaries,
+    )
+
+
 def run_evaluation(
     limit: Optional[int] = None,
     output_path: Optional[Path] = None,
     engine: Optional[OPMEngine] = None,
     config: Optional[AppConfig] = None,
+    strict_live: bool = False,
+    resume: bool = False,
 ) -> EvaluationReport:
     """Run the golden benchmark through OPMEngine and compute calibration & utility metrics."""
     cfg = config or settings
     opm = engine or OPMEngine(config=cfg)
     records = load_golden_benchmark(cfg.golden_eval_path, limit=limit)
 
-    probabilities: List[float] = []
-    outcomes: List[int] = []
-    opm_total_utility = 0.0
-    naive_total_utility = 0.0
-    query_details: List[Dict[str, Any]] = []
-    domain_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    completed_by_id: Dict[str, Dict[str, Any]] = {}
+    if resume and output_path is not None and output_path.exists():
+        try:
+            existing = read_json(output_path)
+            for row in existing.get("query_details", []):
+                if isinstance(row, dict) and row.get("id"):
+                    completed_by_id[str(row["id"])] = row
+            logger.info(
+                "Resuming evaluation from checkpoint",
+                extra={
+                    "payload": {
+                        "output_path": str(output_path),
+                        "completed_count": len(completed_by_id),
+                    }
+                },
+            )
+        except Exception:
+            completed_by_id = {}
 
+    query_details: List[Dict[str, Any]] = []
     for record in records:
+        if record.id in completed_by_id:
+            query_details.append(completed_by_id[record.id])
+            continue
+
         profile = cfg.get_risk_profile(record.domain)
-        meu_res = opm.evaluate_query(query=record.query, domain=record.domain)
-        naive_res = opm.evaluate_naive_query(query=record.query, domain=record.domain)
+        meu_res = opm.evaluate_query(
+            query=record.query, domain=record.domain, strict_live=strict_live
+        )
+        naive_res = opm.evaluate_naive_query(
+            query=record.query, domain=record.domain, strict_live=strict_live
+        )
 
         theta_opm = evaluate_ground_truth_entailment(
             modal_answer=meu_res.modal_answer,
@@ -260,11 +339,6 @@ def run_evaluation(
             naive_theta=theta_naive,
         )
 
-        probabilities.append(meu_res.p_correct)
-        outcomes.append(theta_opm)
-        opm_total_utility += opm_u
-        naive_total_utility += naive_u
-
         detail_row = {
             "id": record.id,
             "domain": record.domain,
@@ -290,48 +364,12 @@ def run_evaluation(
             "naive_utility": naive_u,
         }
         query_details.append(detail_row)
-        domain_buckets[record.domain].append(detail_row)
 
-    brier = compute_brier_score(probabilities, outcomes)
-    bins, ece = compute_calibration_bins(probabilities, outcomes)
-    utility_gain = opm_total_utility - naive_total_utility
+        if output_path is not None:
+            checkpoint_report = _build_report_from_details(query_details, cfg)
+            write_json_atomic(output_path, checkpoint_report.model_dump(mode="json"))
 
-    domain_summaries: Dict[str, Dict[str, Any]] = {}
-    for dom_name, dom_rows in domain_buckets.items():
-        dom_profile = cfg.get_risk_profile(dom_name)
-        dom_probs = [float(r["p_correct"]) for r in dom_rows]
-        dom_outcomes = [int(r["theta"]) for r in dom_rows]
-        dom_brier = compute_brier_score(dom_probs, dom_outcomes)
-        _, dom_ece = compute_calibration_bins(dom_probs, dom_outcomes)
-        dom_opm_u = sum(float(r["opm_utility"]) for r in dom_rows)
-        dom_naive_u = sum(float(r["naive_utility"]) for r in dom_rows)
-        domain_summaries[dom_name] = {
-            "label": dom_profile.label,
-            "count": len(dom_rows),
-            "decision_threshold": round(dom_profile.decision_threshold, 4),
-            "mc_samples": dom_profile.mc_samples,
-            "u_tp": dom_profile.u_tp,
-            "u_fp": dom_profile.u_fp,
-            "u_fn": dom_profile.u_fn,
-            "u_tn": dom_profile.u_tn,
-            "brier_score": round(dom_brier, 4),
-            "ece": round(dom_ece, 4),
-            "opm_total_utility": round(dom_opm_u, 2),
-            "naive_total_utility": round(dom_naive_u, 2),
-            "utility_gain": round(dom_opm_u - dom_naive_u, 2),
-        }
-
-    report = EvaluationReport(
-        total_queries=len(records),
-        brier_score=round(brier, 4),
-        ece=round(ece, 4),
-        bins=bins,
-        opm_total_utility=round(opm_total_utility, 2),
-        naive_total_utility=round(naive_total_utility, 2),
-        utility_gain=round(utility_gain, 2),
-        query_details=query_details,
-        domain_summaries=domain_summaries,
-    )
+    report = _build_report_from_details(query_details, cfg)
 
     if output_path is not None:
         write_json_atomic(output_path, report.model_dump(mode="json"))
@@ -478,10 +516,25 @@ def main() -> None:
         default="results/baseline_eval.json",
         help="Output filepath for the JSON EvaluationReport.",
     )
+    parser.add_argument(
+        "--strict-live",
+        action="store_true",
+        help="Fail instead of falling back to offline simulation if Groq models exhaust quota.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from an existing checkpoint at --output, skipping already-completed query IDs.",
+    )
     args = parser.parse_args()
 
     out_path = Path(args.output)
-    report = run_evaluation(limit=args.limit, output_path=out_path)
+    report = run_evaluation(
+        limit=args.limit,
+        output_path=out_path,
+        strict_live=args.strict_live,
+        resume=args.resume,
+    )
     print_evaluation_summary(report)
 
 

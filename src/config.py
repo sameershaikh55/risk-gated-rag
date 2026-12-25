@@ -6,7 +6,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 from groq import Groq
@@ -162,6 +162,16 @@ class AppConfig:
             "FALLBACK_MODEL", "openai/gpt-oss-120b"
         ).strip()
     )
+    fallback_models: List[str] = field(
+        default_factory=lambda: [
+            m.strip()
+            for m in os.getenv(
+                "FALLBACK_MODELS",
+                f"{os.getenv('FALLBACK_MODEL', 'openai/gpt-oss-120b').strip()},qwen/qwen3.8-27b",
+            ).split(",")
+            if m.strip()
+        ]
+    )
     log_level: str = field(
         default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").upper().strip()
     )
@@ -229,6 +239,17 @@ class AppConfig:
     )
     prompts_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "prompts")
     results_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "results")
+
+    @property
+    def model_chain(self) -> List[str]:
+        """Return deduplicated ordered list of primary + fallback Groq models."""
+        candidates = [self.groq_model, self.fallback_model, *self.fallback_models]
+        unique: List[str] = []
+        for model_name in candidates:
+            cleaned = (model_name or "").strip()
+            if cleaned and cleaned not in unique:
+                unique.append(cleaned)
+        return unique
 
     @property
     def has_valid_api_key(self) -> bool:

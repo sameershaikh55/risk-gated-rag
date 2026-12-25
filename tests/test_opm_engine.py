@@ -209,3 +209,27 @@ def test_evaluate_naive_query_offline_fallback() -> None:
     assert naive_res.answer != ""
     assert naive_res.answer != ABSTAIN_FALLBACK_MESSAGE
     assert len(naive_res.context_chunks) >= 1
+
+
+def test_model_chain_and_strict_live_mode() -> None:
+    """Verify 3-model fallback chain and strict_live raising instead of offline fallback."""
+    cfg = AppConfig()
+    assert cfg.model_chain[:3] == [
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+    ]
+
+    engine = OPMEngine(config=cfg, groq_client=None)
+    with pytest.raises(RuntimeError, match="Strict live mode enabled"):
+        engine.evaluate_query(
+            query="What is the adult intramuscular epinephrine dosage and concentration for acute anaphylaxis?",
+            domain="medical_triage",
+            strict_live=True,
+        )
+    with pytest.raises(RuntimeError, match="Strict live mode enabled"):
+        engine.evaluate_naive_query(
+            query="What is the adult intramuscular epinephrine dosage and concentration for acute anaphylaxis?",
+            domain="medical_triage",
+            strict_live=True,
+        )
