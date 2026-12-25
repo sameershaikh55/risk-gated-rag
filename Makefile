@@ -13,7 +13,7 @@ eval-smoke:
 	uv run python -m src.eval --limit 6 --output results/smoke_eval.json
 
 eval:
-	uv run python -m src.eval --output results/baseline_eval.json
+	uv run python -m src.eval --output results/baseline_eval.json --strict-live --resume
 
 ui:
 	uv run streamlit run src/app.py
