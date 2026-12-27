@@ -1,4 +1,4 @@
-# Risk-Gated RAG Pipeline & Automated Eval Harness (OPM)
+# Risk-Gated RAG Pipeline & Automated Eval Harness
 
 **Architecture:** Enterprise-Safe Retrieval-Augmented Generation with Configurable Error-Cost Guardrails, Grounded Monte Carlo Consistency & Maximum Expected Utility (MEU)
 
