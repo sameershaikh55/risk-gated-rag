@@ -191,22 +191,22 @@ def _load_or_run_report() -> Optional[EvaluationReport]:
 def main() -> None:
     """Render the Streamlit OPM RAG Evaluator application."""
     st.set_page_config(
-        page_title="Utility-Aware RAG Evaluator (OPM)",
+        page_title="Risk-Gated RAG Evaluator (OPM)",
         layout="wide",
     )
     _init_session_state()
 
-    st.title("Utility-Aware RAG Evaluator — Optimal Predictor Machine (OPM)")
+    st.title("Risk-Gated RAG Pipeline & Abstention Guardrail")
     st.caption(
-        "Bayesian Decision Theory, Domain-Specific Risk Profiles, "
-        "Dynamic Monte Carlo Probability Elicitation & Side-by-Side Naive RAG Baseline"
+        "Configurable Error-Cost Rules, Domain-Specific Risk Profiles, "
+        "Grounded Consistency Sampling & Side-by-Side Naive RAG Baseline"
     )
 
     # -------------------------------------------------------------------------
     # Sidebar: Domain Risk Profile, Asymmetric Utility Matrix & Dynamic MC Gate
     # -------------------------------------------------------------------------
     with st.sidebar:
-        st.header("Decision Matrix & Gate")
+        st.header("Error-Cost Rules & Guardrail")
         st.selectbox(
             "Domain Risk Profile Preset:",
             options=[
@@ -325,14 +325,14 @@ def main() -> None:
         #     st.rerun()
 
     tab_sandbox, tab_telemetry = st.tabs(
-        ["Live OPM Sandbox", "Calibration & Benchmark Telemetry"]
+        ["Live Guardrail Sandbox", "Regression & Calibration Telemetry"]
     )
 
     # -------------------------------------------------------------------------
-    # Tab 1: Live OPM Sandbox
+    # Tab 1: Live Guardrail Sandbox
     # -------------------------------------------------------------------------
     with tab_sandbox:
-        st.subheader("Interactive Decision-Theoretic RAG Query Sandbox")
+        st.subheader("Interactive Risk-Gated RAG Query Sandbox")
 
         benchmark_records = load_golden_benchmark()
         preset_options = ["Custom User Query"] + [
@@ -371,7 +371,7 @@ def main() -> None:
             and not st.session_state.get("custom_utilities_edited", False)
         )
 
-        if st.button("Execute OPM vs. Naive RAG", type="primary"):
+        if st.button("Run Risk-Gated RAG vs. Naive RAG", type="primary"):
             cache_m_tag = "auto" if (auto_infer_profile and auto_sync_mc) else str(mc_samples)
             cache_key = _sandbox_cache_key(user_query, selected_domain, mc_samples)
             sandbox_cache = _load_sandbox_cache() if use_sandbox_cache else {}
@@ -526,10 +526,10 @@ def main() -> None:
             st.dataframe(sample_rows, use_container_width=True)
 
     # -------------------------------------------------------------------------
-    # Tab 2: Calibration & Benchmark Telemetry
+    # Tab 2: Regression & Calibration Telemetry
     # -------------------------------------------------------------------------
     with tab_telemetry:
-        st.subheader("Empirical Probability Calibration & Cumulative Utility Telemetry")
+        st.subheader("Automated Hallucination Regression & Calibration Telemetry")
 
         col_btn1, col_btn2 = st.columns([1, 3])
         total_bench = len(benchmark_records)

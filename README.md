@@ -1,12 +1,12 @@
-# Utility-Aware RAG Evaluator (Optimal Predictor Machine - OPM)
+# Risk-Gated RAG Pipeline & Automated Eval Harness (OPM)
 
-**Architecture:** Decision-Theoretic Retrieval-Augmented Generation with Grounded Monte Carlo Probability Elicitation & Maximum Expected Utility (MEU)
+**Architecture:** Enterprise-Safe Retrieval-Augmented Generation with Configurable Error-Cost Guardrails, Grounded Monte Carlo Consistency & Maximum Expected Utility (MEU)
 
 ---
 
-## 1. Theoretical Foundation
+## 1. Overview & Decision-Theoretic Guardrail
 
-Standard Retrieval-Augmented Generation (RAG) pipelines behave as unconstrained text generators that frequently hallucinate when retrieved context is incomplete, ambiguous, or absent. This repository wraps the generative model inside an **Optimal Predictor Machine (OPM)** governed by Bayesian decision theory.
+Standard Retrieval-Augmented Generation (RAG) pipelines behave as unconstrained always-answer generators that frequently hallucinate when retrieved context is incomplete, ambiguous, or absent. This repository wraps the RAG pipeline inside a **risk-gated abstention guardrail**—implemented as an **Optimal Predictor Machine (OPM)** governed by Bayesian decision theory—so the assistant knows when to answer from technical, clinical, or compliance documents and when to abstain instead of guessing.
 
 ### 1.1 Decision Space & States of Nature
 - **Incoming Query & Context:** For a query $q$ and top-$k$ retrieved chunks $C = \{c_1, \dots, c_k\}$, let $s_{\max} = \max_i \text{sim}(q, c_i)$ denote the top cosine similarity score.
