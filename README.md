@@ -2,6 +2,9 @@
 
 **Architecture:** Enterprise-Safe Retrieval-Augmented Generation with Configurable Error-Cost Guardrails, Grounded Monte Carlo Consistency & Maximum Expected Utility (MEU)
 
+## Demo
+https://github.com/user-attachments/assets/4f5ba207-9d0c-44c1-b16b-099db0eb79ab
+
 ---
 
 ## 1. Overview & Decision-Theoretic Guardrail
